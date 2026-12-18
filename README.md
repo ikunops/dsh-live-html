@@ -21,9 +21,9 @@
 
 ```powershell
 # 1. 附着要预览的 HTML（助手或用户都可做）
-Invoke-WebRequest -Method POST -Uri http://127.0.0.1:59374/dsh-live-html/attach `
+Invoke-WebRequest -Method POST -Uri http://127.0.0.1:<DSH Web 端口>/dsh-live-html/attach `
   -ContentType 'application/json' -Body '{"file":"E:/deepseek项目/live-html-demo/index.html"}'
-# 2. 侧栏浏览器会自动打开 http://127.0.0.1:59374/dsh-live-html/page
+# 2. 侧栏浏览器会自动打开 http://127.0.0.1:<DSH Web 端口>/dsh-live-html/page
 # 3. 继续改文件即可；页面会自动刷新
 ```
 
