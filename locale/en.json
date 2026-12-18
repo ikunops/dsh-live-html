@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Live HTML preview",
+    "description": "Serves a workspace HTML file on loopback and opens it in the sidebar browser: edits reach the page within a few hundred milliseconds without a manual refresh; sibling CSS, JS and images are served too."
+  }
+}

@@ -1,0 +1,48 @@
+window.__ModuleLoader__.load({
+  id: 'dsh-live-html',
+  factory(require) {
+    return {
+      inject: ['sidebarRight'],
+      apply(ctx) {
+        // When a file is attached (attachSeq changes) or the host's loopback
+        // page URL changes (new server port after a reload), open it in the
+        // sidebar's Browser tab. The page itself then auto-reloads on edits.
+        const KEY = '__dsh_live_html_opened__'
+        let lastToken = ''
+        try {
+          lastToken = window.sessionStorage.getItem(KEY) || ''
+        } catch (error) {
+          void error
+        }
+
+        const tick = async () => {
+          try {
+            const r = await fetch('/dsh-live-html/state', { cache: 'no-store' })
+            if (!r.ok) return
+            const s = await r.json()
+            if (s.attached && typeof s.url === 'string' && s.url !== '') {
+              const token = String(s.attachSeq) + '|' + s.url
+              if (token !== lastToken) {
+                lastToken = token
+                try {
+                  window.sessionStorage.setItem(KEY, token)
+                } catch (error) {
+                  void error
+                }
+                ctx.sidebarRight.openTab('browser', { params: { url: s.url } })
+              }
+            }
+          } catch (error) {
+            void error
+          }
+        }
+
+        ctx.effect(() => {
+          const timer = window.setInterval(() => { void tick() }, 500)
+          void tick()
+          return () => window.clearInterval(timer)
+        })
+      },
+    }
+  },
+})
