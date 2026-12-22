@@ -1,6 +1,6 @@
 {
   "name": "dsh-live-html",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "author": "ikunops <308492886@qq.com>",
@@ -8,16 +8,18 @@
     "dsh": "^0.3.0-rc.1"
   },
   "type": "module",
-  "description": "Serve a workspace HTML file on loopback with an auto-reload script and open it in the sidebar browser: every edit shows up without a manual refresh.",
+  "description": "Serve a workspace HTML file on loopback with an auto-reload script and open it in the sidebar browser: every edit shows up without a manual refresh, with a live-gen mirror and cursor-led swarm overlay.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./swarm-overlay": "./swarm-overlay.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
     "client.js",
+    "swarm-overlay.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
