@@ -73,3 +73,16 @@ Invoke-WebRequest -Method POST -Uri http://127.0.0.1:<DSH Web 端口>/dsh-live-h
 - 解析前先截掉服务端追加的注入脚本（`<script data-dsh-live…`），否则文件断在标签中间时脚本会被当成正文文字。
 - 样式与 HUD 由插件注入（`#dsh-live-style` / `.dsh-live-hud`），仅在 `html[data-dsh-live-writing]` 时生效；`[class*=reveal]` 的入场动画会被强制取消。
 - `active` 变回 false（或回放结束）→ `location.reload()`，标记全部消失（它们从来没进过文件）。
+
+## 实时光标集群（swarm overlay，注入脚本 4/4）
+
+只在 `html[data-dsh-live-writing]`（逐字镜像进行中）时出现，挂在 `document.documentElement` 上（不随 body 重建消失）：
+
+- **选中框 + 四个角手柄**：贴住当前 `[data-live-focus]` 元素（替换掉原来的实线 outline）；框的 left/top/width/height 带 .28s 过渡，换块时滑过去。
+- **尺寸徽章**：框下方显示真实的 `宽 × 高`（如 `490 × 52`）。
+- **标尺**：顶部和左侧 16px 刻度条，高亮当前块在视口里的那一段。
+- **写入头光标**：I-beam 停在最后一个已写入字符的末尾（用 `Range` 取最后一个文本节点的客户端矩形），旁边一条闪烁的插入符。
+- **光标群**：其余 8 个箭头光标（带 AI N 标签）绕着焦点块转；**数量跟真实写入速度走**（读 HUD 的「N 字符」算 chars/s，慢时 2 个、快时最多 9 个）。
+- 光标绕的矩形至少 190×120（小元素也不会挤成一团）。
+
+它由 `SWARM_SCRIPT` 注入；不依赖任何页面侧代码。截图：`docs/swarm-overlay.png`。

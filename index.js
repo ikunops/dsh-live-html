@@ -318,6 +318,220 @@ const LIVE_GEN_SCRIPT = [
   '</script>',
 ].join('\n')
 
+/**
+ * Live swarm overlay — shown only while the live-gen mirror is writing
+ * (`html[data-dsh-live-writing]`).
+ *
+ * It adds what a plain outline lacks: a Figma-style selection frame with
+ * corner handles and a W × H badge around the focus block, top/left rulers
+ * with the measured span highlighted, a caret at the actual write head, and
+ * a swarm of cursors orbiting the block. The cursor count follows the real
+ * writing speed read from the HUD, and the caret sits on the last character
+ * written — nothing here is a canned loop.
+ */
+const SWARM_SCRIPT = `<script data-dsh-live-swarm>
+(function () {
+  try {
+    if (window.__dshLiveSwarm) return
+    window.__dshLiveSwarm = true
+
+    var N = 9
+    var overlay = null
+    var box = null
+    var badge = null
+    var rt = null
+    var rl = null
+    var caret = null
+    var cursors = []
+    var tick = 0
+    var lastChars = -1
+    var lastAt = 0
+    var speed = 0
+
+    var CSS =
+      '.dsh-live-swarm{position:fixed;inset:0;pointer-events:none;z-index:2147482900;overflow:hidden}' +
+      '.dsh-live-swarm *{box-sizing:border-box}' +
+      'html[data-dsh-live-writing] [data-live-focus]{outline:0 !important;box-shadow:none !important}' +
+      '.dsh-live-swarm-box{position:fixed;left:0;top:0;width:0;height:0;border:1.5px solid rgba(56,189,248,.92);border-radius:3px;transition:left .28s cubic-bezier(.2,.8,.2,1),top .28s cubic-bezier(.2,.8,.2,1),width .28s cubic-bezier(.2,.8,.2,1),height .28s cubic-bezier(.2,.8,.2,1)}' +
+      '.dsh-live-swarm-box i{position:absolute;width:7px;height:7px;border:1.5px solid #38bdf8;background:#0b1220;border-radius:1px}' +
+      '.dsh-live-swarm-box i.tl{left:-4.5px;top:-4.5px}' +
+      '.dsh-live-swarm-box i.tr{right:-4.5px;top:-4.5px}' +
+      '.dsh-live-swarm-box i.bl{left:-4.5px;bottom:-4.5px}' +
+      '.dsh-live-swarm-box i.br{right:-4.5px;bottom:-4.5px}' +
+      '.dsh-live-swarm-badge{position:fixed;left:0;top:0;padding:2px 6px;border-radius:4px;background:#38bdf8;color:#06121f;font:600 11px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:nowrap;transition:left .28s cubic-bezier(.2,.8,.2,1),top .28s cubic-bezier(.2,.8,.2,1)}' +
+      '.dsh-live-swarm-rt{position:fixed;left:0;top:0;right:0;height:16px;background-color:rgba(11,18,32,.72);background-image:repeating-linear-gradient(90deg,rgba(56,189,248,.5) 0 1px,transparent 1px 20px);border-bottom:1px solid rgba(56,189,248,.3)}' +
+      '.dsh-live-swarm-rt i{position:absolute;top:0;height:100%;background:rgba(56,189,248,.28)}' +
+      '.dsh-live-swarm-rl{position:fixed;left:0;top:0;bottom:0;width:16px;background-color:rgba(11,18,32,.72);background-image:repeating-linear-gradient(0deg,rgba(56,189,248,.5) 0 1px,transparent 1px 20px);border-right:1px solid rgba(56,189,248,.3)}' +
+      '.dsh-live-swarm-rl i{position:absolute;left:0;width:100%;background:rgba(56,189,248,.28)}' +
+      '.dsh-live-swarm-cur{position:fixed;left:0;top:0;will-change:transform;transition:transform .34s cubic-bezier(.2,.8,.2,1),opacity .25s ease}' +
+      '.dsh-live-swarm-cur svg{display:block;filter:drop-shadow(0 2px 3px rgba(0,0,0,.28))}' +
+      '.dsh-live-swarm-cur b{position:absolute;left:15px;top:17px;font:600 10px/1.4 ui-monospace,Menlo,Consolas,monospace;color:#06121f;background:#38bdf8;padding:1px 5px;border-radius:4px;white-space:nowrap}' +
+      '.dsh-live-swarm-caret{position:fixed;left:0;top:0;width:2px;height:16px;background:#38bdf8;animation:dsh-live-caret 1s steps(1) infinite}' +
+      '@keyframes dsh-live-caret{50%{opacity:0}}'
+
+    function ensureStyle() {
+      if (document.getElementById('dsh-live-swarm-style')) return
+      var s = document.createElement('style')
+      s.id = 'dsh-live-swarm-style'
+      s.textContent = CSS
+      ;(document.head || document.documentElement).appendChild(s)
+    }
+
+    function build() {
+      ensureStyle()
+      overlay = document.createElement('div')
+      overlay.className = 'dsh-live-swarm'
+      overlay.setAttribute('aria-hidden', 'true')
+
+      rt = document.createElement('div')
+      rt.className = 'dsh-live-swarm-rt'
+      rt.innerHTML = '<i></i>'
+      rl = document.createElement('div')
+      rl.className = 'dsh-live-swarm-rl'
+      rl.innerHTML = '<i></i>'
+      box = document.createElement('div')
+      box.className = 'dsh-live-swarm-box'
+      box.innerHTML = '<i class="tl"></i><i class="tr"></i><i class="bl"></i><i class="br"></i>'
+      badge = document.createElement('div')
+      badge.className = 'dsh-live-swarm-badge'
+      caret = document.createElement('div')
+      caret.className = 'dsh-live-swarm-caret'
+
+      overlay.appendChild(rt)
+      overlay.appendChild(rl)
+      overlay.appendChild(box)
+      overlay.appendChild(badge)
+      overlay.appendChild(caret)
+
+      for (var i = 0; i < N; i++) {
+        var c = document.createElement('div')
+        c.className = 'dsh-live-swarm-cur'
+        if (i === 0) {
+          c.innerHTML = '<svg width="14" height="20" viewBox="0 0 14 20"><path d="M4 2v16M1 2h6M1 18h6" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round"/></svg>'
+        } else {
+          c.innerHTML = '<svg width="22" height="22" viewBox="0 0 24 24"><path d="M4 2 L20 11.5 L12.6 13.4 L9.2 20.6 Z" fill="#38bdf8" stroke="#0b1220" stroke-width="1.4" stroke-linejoin="round"/></svg><b>AI ' + i + '</b>'
+        }
+        overlay.appendChild(c)
+        cursors.push(c)
+      }
+
+      document.documentElement.appendChild(overlay)
+      overlay.style.display = 'none'
+    }
+
+    function writeHead(el) {
+      try {
+        var w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null)
+        var last = null
+        while (w.nextNode()) {
+          if (w.currentNode.nodeValue.replace(/\\s+/g, '') !== '') last = w.currentNode
+        }
+        if (last === null) return null
+        var range = document.createRange()
+        range.selectNodeContents(last)
+        range.collapse(false)
+        var rects = range.getClientRects()
+        var rr = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect()
+        return { x: rr.right, y: rr.top + rr.height / 2 }
+      } catch (e) {
+        return null
+      }
+    }
+
+    function charsNow() {
+      var h = document.querySelector('.dsh-live-hud span')
+      if (!h) return -1
+      var m = /([0-9][0-9,]*)\\s*字符/.exec(h.textContent || '')
+      return m ? parseInt(m[1].replace(/,/g, ''), 10) : -1
+    }
+
+    function step() {
+      var writing = document.documentElement.hasAttribute('data-dsh-live-writing')
+      var el = writing ? document.querySelector('[data-live-focus]') : null
+      if (!writing || !el) {
+        if (overlay && overlay.style.display !== 'none') overlay.style.display = 'none'
+        return
+      }
+      if (!overlay) build()
+      var r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) {
+        overlay.style.display = 'none'
+        return
+      }
+      overlay.style.display = ''
+      tick++
+
+      var now = Date.now()
+      var c = charsNow()
+      if (c >= 0) {
+        if (lastChars >= 0 && now > lastAt) {
+          var inst = (c - lastChars) * 1000 / (now - lastAt)
+          speed = speed * 0.6 + inst * 0.4
+        }
+        lastChars = c
+        lastAt = now
+      }
+
+      var W = Math.round(r.width)
+      var H = Math.round(r.height)
+
+      box.style.left = r.left + 'px'
+      box.style.top = r.top + 'px'
+      box.style.width = W + 'px'
+      box.style.height = H + 'px'
+
+      badge.textContent = W + ' × ' + H
+      badge.style.left = Math.max(0, Math.min(window.innerWidth - 90, r.left)) + 'px'
+      badge.style.top = Math.min(window.innerHeight - 24, r.bottom + 8) + 'px'
+
+      var x0 = Math.max(0, r.left)
+      var x1 = Math.min(window.innerWidth, r.right)
+      var y0 = Math.max(0, r.top)
+      var y1 = Math.min(window.innerHeight, r.bottom)
+      rt.firstChild.style.left = x0 + 'px'
+      rt.firstChild.style.width = Math.max(0, x1 - x0) + 'px'
+      rl.firstChild.style.top = y0 + 'px'
+      rl.firstChild.style.height = Math.max(0, y1 - y0) + 'px'
+
+      var head = writeHead(el)
+      if (head === null) head = { x: r.left + 24, y: r.top + 20 }
+      caret.style.left = (head.x - 1) + 'px'
+      caret.style.top = (head.y - 9) + 'px'
+      cursors[0].style.transform = 'translate(' + Math.round(head.x + 2) + 'px,' + Math.round(head.y - 10) + 'px)'
+
+      var active = 2
+      if (speed > 5) active = Math.min(N, 2 + Math.round(Math.min(7, speed / 18)))
+      /* orbit around a rectangle at least 190 × 120 so the swarm spreads out
+         even when the focus element is a small link */
+      var ow = Math.max(W + 48, 190)
+      var oh = Math.max(H + 48, 120)
+      var ox = r.left - (ow - W) / 2
+      var oy = r.top - (oh - H) / 2
+      var per = 2 * (ow + oh)
+      for (var i = 1; i < N; i++) {
+        if (i >= active) {
+          cursors[i].style.opacity = '0'
+          continue
+        }
+        cursors[i].style.opacity = '1'
+        var dir = i % 2 === 0 ? 1 : -1
+        var t = (tick * 16 * dir + i * per / N) % per
+        if (t < 0) t += per
+        var px
+        var py
+        if (t < ow) { px = ox + t; py = oy }
+        else if (t < ow + oh) { px = ox + ow; py = oy + (t - ow) }
+        else if (t < 2 * ow + oh) { px = ox + ow - (t - ow - oh); py = oy + oh }
+        else { px = ox; py = oy + oh - (t - 2 * ow - oh) }
+        cursors[i].style.transform = 'translate(' + Math.round(px) + 'px,' + Math.round(py) + 'px)'
+      }
+    }
+
+    window.setInterval(step, 120)
+  } catch (e) {}
+})();
+</script>`
+
 function serviceOf(ctx, name) {
   if (ctx !== null && typeof ctx === 'object' && typeof ctx.get === 'function') return ctx.get(name)
   return ctx === null || ctx === undefined ? undefined : ctx[name]
@@ -354,7 +568,7 @@ function readJson(req) {
 }
 
 function putReloadScript(html) {
-  const inject = RELOAD_SCRIPT + '\n' + FOCUS_SCRIPT + '\n' + LIVE_GEN_SCRIPT
+  const inject = RELOAD_SCRIPT + '\n' + FOCUS_SCRIPT + '\n' + LIVE_GEN_SCRIPT + '\n' + SWARM_SCRIPT
   if (/<\/body\s*>/i.test(html)) return html.replace(/<\/body\s*>/i, inject + '\n</body>')
   return html + '\n' + inject + '\n'
 }
