@@ -5,11 +5,12 @@
 ## 工作方式
 
 1. Host 提供一个回环 HTTP 路由族 `/dsh-live-html/*`：
-   - `GET /dsh-live-html/page` —— 读取被附着的 HTML，在 `</body>` 前注入一段 20 行的轮询脚本后返回（不落盘，不改原文件）
+   - `GET /dsh-live-html/page` —— 读取被附着的 HTML，在 `</body>` 前注入四段脚本（自动刷新、聚焦相机、live-gen 镜像、swarm 光标）后返回（不落盘，不改原文件）
    - `GET /dsh-live-html/version` —— 返回 `<mtimeMs>-<size>`，页面脚本每 300ms 取一次
    - `GET /dsh-live-html/state` —— `{ attached, file, attachSeq, version, exists, mtimeMs, size }`
    - `POST /dsh-live-html/attach` —— body `{ "file": "绝对路径.html" }`，附着并 `attachSeq++`
    - `POST /dsh-live-html/detach`
+   - `GET /dsh-live-html/swarm.js` —— swarm 光标集群脚本（`swarm-overlay.js`）
    - 其它路径 = 被附着 HTML 同目录的静态资源（CSS / JS / 图片 / 字体…），挡跨目录穿越
 2. Client（`client.js`）每 500ms 看一次 `state.attachSeq`；一看到新的 attach 就调 `ctx.sidebarRight.openTab('browser', { params: { url: location.origin + '/dsh-live-html/page' } })`，在侧栏浏览器里打开。
 3. `page` 的脚本：
@@ -33,6 +34,7 @@ Invoke-WebRequest -Method POST -Uri http://127.0.0.1:<DSH Web 端口>/dsh-live-h
 - `file:` 不能直接用：侧栏浏览器只收 HTTP(S)，且本地文件被拒（那是 Document Preview 的活）。所以走本插件的回环路由。
 - 侧栏浏览器是 **Desktop 的 Electron `<webview>`**（Web 端的侧栏浏览器是跨域 sandbox iframe；本路由在同一页面的 webview 里也照常可用）。
 - 自动刷新是整页 `location.reload()`（不是 CSS-only HMR）；滚动位置会保留。
+- **实时生成镜像 / swarm 光标** 只在页面同目录 `state/gen.json` 有 `active:true` 或新的 `replay` 时启用；平时编辑仍走自动刷新。
 - 没做历史版本/撤销：每次保存都直接反映最新文件；要回放/回退用编辑器或 git。
 
 ## 接口速查
@@ -55,18 +57,19 @@ Invoke-WebRequest -Method POST -Uri http://127.0.0.1:<DSH Web 端口>/dsh-live-h
 - **用户优先**：手动滚轮 / 触摸 / 按键 → 相机暂停 1.5s，然后自动接回焦点块。
 - 没有 `data-live-focus` 元素时相机什么都不做（零开销：每帧一次 `querySelector`）。
 
-配合「逐字写入」的页面（见 `business-site/live-gen.js`：文件写到哪、页面长到哪，正在写的块打上 `data-live-focus`），效果是：侧栏内容溢出时，视角跟着正在写的那一块一路平滑下移，像一镜到底。
+配合 live-gen 的逐字写入（见下一节：文件写到哪、页面长到哪，正在写的块打上 `data-live-focus`），效果是：侧栏内容溢出时，视角跟着正在写的那一块一路平滑下移，像一镜到底。
 
-## 自动生成镜像（live-gen，注入脚本 3/3）
+## 自动生成镜像（live-gen，注入脚本 3/4）
 
 页面自己一行都不用改。插件注入的 `LIVE_GEN_SCRIPT` 会看页面同目录的 `state/gen.json`：
 
-`json
+```json
 { "active": true }                                  // 实时：镜像磁盘上的文件
 { "replay": 1797495917734, "chars": 6, "interval": 40 }   // 回放：按当前文本逐段长出来
-`
+```
 
-- **实时**：每 70ms `fetch(location.pathname)` 取文件此刻的内容 → `DOMParser` 解析（半截 HTML 也能解析）→ 给容器打 `data-live-block`（虚线框）、给「写入头」打 `data-live-focus`（实线框）→ `document.body.innerHTML = …`。写到哪长到哪。
+- **实时**：每 35ms `fetch(location.pathname + "?ts=…")` 取文件此刻的内容 → `stripInjected` 去掉注入脚本 → `DOMParser` 解析（半截 HTML 也能解析）→ 给容器打 `data-live-block`（虚线框）、给「写入头」打 `data-live-focus`（实线框）→ 用 `morphChildren` 原位 diff 更新 body（不是整块 `innerHTML` 重建，已存在的节点和状态不丢）。
+- **渐进揭示**：`<head>`（含 `<style>`）整段生效；`<body>` 按 `revealChars = 12` / `revealInterval = 16ms`（约 750 字符/秒）逐段露出。`advanceReveal` 跳过未闭合的标签和注释，`balanceHtml` 把半截标签补齐成合法 HTML；`shownBody` 只增不减，文件被截短时回夹而不是清空重来。`<body>` 还没出现时整段内容按 head 前缀处理，`<body>` 出现后继续往下揭示，不会卡死。
 - **写入头** = 文档里最后一个非空文本节点的父元素，或最后新打开的元素（空容器也能被框出）→ 焦点从大容器一路细到叶子（section → div → h4 → a），和元素选择器「从大到小」一致。
 - **块（虚线）** 是通用选择器 `section, article, aside, header, footer, nav, form, table, ul, ol, li, figure, blockquote`，不用每页配置。
 - 进镜像前会 `history.replaceState` 摘掉 URL 的 hash（否则每次重建 body 浏览器都会滚回锚点，表现为「回到顶部 → 下拉」循环），并冻结自动刷新（把 `/dsh-live-html/version` 的回答固定住）。
@@ -76,16 +79,18 @@ Invoke-WebRequest -Method POST -Uri http://127.0.0.1:<DSH Web 端口>/dsh-live-h
 
 ## 实时光标集群（swarm overlay，注入脚本 4/4）
 
-只在 `html[data-dsh-live-writing]`（live-gen 镜像进行中）时出现。脚本由 `/dsh-live-html/swarm.js` 提供，挂在 `document.documentElement` 上，不随 `body.innerHTML` 重建消失，也不依赖任何页面侧代码。
+只在 `html[data-dsh-live-writing]`（live-gen 镜像进行中）时出现。脚本由 `/dsh-live-html/swarm.js` 提供，挂在 `document.documentElement` 上，不随 `body` 重建消失，也不依赖任何页面侧代码。
 
 - **施工胶囊（顶部居中）**：`施工中 · 活跃光标 N · 已落位 M 项`，带扫动进度条；收尾时切换为 `收尾校验中 · 光标聚拢`。
 - **控制条（右下角）**：`并发 1 / 3 / 6`、`速度 1× / 2× / 3×`，施工中点击即时生效（默认 `6` / `2×`）。并发数限制同时在岗的光标数；速度按比例缩放逐字、拉框、扫描、参考线和光标移动。
-- **光标先到位、动作再发生**：新光标从页面中心一小簇出发，到达目标后动作才开始——拉框从左上角起拖、I 形光标到文字起点才打字、扫描箭头到左上角才揭开、钢笔到起点才画参考线。光标追击带紧贴吸附（误差 <1.2px）。
-- **拉框 + 尺寸**：`layout` / `ui` 光标先走到元素左上角，再沿右下角拉出测量框；宽高与 `宽 × 高` 徽章跟着光标增长，完成后闪一下、在光标处打一个点击涟漪再收工。
-- **逐字输入**：所有 copy 文本（标题、段落、`summary`、导航/按钮链接、文本组）先隐藏原文，用同宽同位置、保留背景/边框/圆角/flex 样式的覆盖层副本逐字显示，I 形光标贴在字尾。短标签快、长段落封顶（1× 约 0.9s，2× 约 0.45s），整页按并发推进而不是一次性粘贴。
-- **文本组**：同一行里的 `span / strong / output / dt / dd` 等小字合并成一个 copy 任务（如养护说明三行、统计行、刻度条、页脚链接），整行作为一个 `copy-NN` 逐字敲完，不再每个小 span 各冒一个光标；文本组克隆会保留图标小块、背景、边框和 flex 排布。
-- **视觉扫描**：`img / svg / video / canvas / picture` 与 `hero-art / card-art / visual / illustration / artwork / mockup` 等大视觉块先保持裁切隐藏，箭头光标到达左上角后，粉白扫描线从上到下揭开（1× 4.2s / 2× 2.1s），箭头沿扫描线带轻微摆动下移。
+- **只给真实有活的元素派光标**：对比前后两次 DOM 快照，只给「新出现或文本变长」的元素派工；光标身份绑定 DOM 元素（WeakMap），兄弟元素新增不会导致 key 漂移或重复派工。
+- **光标先到位、动作再发生**：新光标出生在目标附近（偏差约 90px 内），到位后才开始动作；光标追击带紧贴吸附（误差 <1.2px）。
+- **拉框 + 尺寸**：`layout` / `ui` 光标飞到元素左上角，沿右下角拉出测量框；宽高与 `宽 × 高` 徽章跟着光标增长。每个元素只量一次，量完即淡出，不反复量。
+- **逐字输入**：`copy` 文本在光标到位前不遮原文；到位后用同宽同位置、保留背景/边框/圆角/flex 样式的覆盖层副本，从「已有字数」往后逐字追（绝不把已出现的字再抹掉重打），追平后短暂停留即交还原文并收工。同一行里的 `span / strong / output / dt / dd` 等小字合并成一个 `copy-NN` 文本组；短标签快、长段落封顶。
+- **视觉扫描**：`img / svg / video / canvas / picture` 与 `hero-art / card-art / visual / illustration / artwork / mockup` 等大视觉块**不隐藏原文**，只由箭头光标沿一条粉白下扫线推进（1× 约 0.9s / 2× 约 0.45s）。
 - **参考线对齐**：同一行/列兄弟元素边缘差 ≤5px 时，琥珀色钢笔光标（`align-NN`）从起点拉出青色虚线，并标注 `顶对齐 / 底对齐 / 左对齐 / 右对齐 · Δpx`；最多同时 2 条。
+- **不磨洋工**：只有真实推进（到位途中、打字中、测量中、扫描中）才刷新活跃时间；静默约 420ms（2× 时约 210ms）或离开视口即退休腾位，队列优先派视口内的活。
+- **不乱画**：收工不弹涟漪圆圈、不补画多余框；只有收尾聚拢（finale）有一次脉冲环。
 - **收尾**：live-gen 结束（`state/gen.json active:false` 或 replay 完成）→ `window.__dshSwarmFinale(reloadAtTop)` 让光标向焦点中心聚拢、打脉冲环，清理逐字副本/扫描/参考线后回顶刷新；成品页再显示 `全部拼装完成` 印章与底部 toast 约 3 秒。
 - **普通刷新不受影响**：收尾回顶使用一次性 `sessionStorage` 标记 `__dsh_live_html_top__<path>`，并把 `history.scrollRestoration` 设为 `manual`；平时手动刷新仍恢复原滚动位置。
 - **目标筛选**：跳过视觉块内部装饰与嵌套 inline 子元素，只给主要布局块、卡片、文本块派光标，避免几十个光标围着同一个小链接抢活。

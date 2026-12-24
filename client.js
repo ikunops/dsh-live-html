@@ -15,11 +15,16 @@ window.__ModuleLoader__.load({
           void error
         }
 
+        let inFlight = false
+        let disposed = false
         const tick = async () => {
+          if (inFlight || disposed) return
+          inFlight = true
           try {
             const r = await fetch('/dsh-live-html/state', { cache: 'no-store' })
             if (!r.ok) return
             const s = await r.json()
+            if (disposed) return
             if (s.attached && typeof s.url === 'string' && s.url !== '') {
               const token = String(s.attachSeq) + '|' + s.url
               if (token !== lastToken) {
@@ -34,13 +39,18 @@ window.__ModuleLoader__.load({
             }
           } catch (error) {
             void error
+          } finally {
+            inFlight = false
           }
         }
 
         ctx.effect(() => {
           const timer = window.setInterval(() => { void tick() }, 500)
           void tick()
-          return () => window.clearInterval(timer)
+          return () => {
+            disposed = true
+            window.clearInterval(timer)
+          }
         })
       },
     }

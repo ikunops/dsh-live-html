@@ -5,15 +5,16 @@
  * can open it:
  *
  *   GET  /dsh-live-html/page       the file + an injected auto-reload script
- *   GET  /dsh-live-html/version    "<mtimeMs>-<size>" — polled by that script
+ *   GET  /dsh-live-html/version    folder signature hash — polled by that script
  *   GET  /dsh-live-html/state      { attached, file, attachSeq, version, ... }
  *   POST /dsh-live-html/attach     { file: "abs/path.html" } → attach + bump attachSeq
  *   POST /dsh-live-html/detach     stop serving (bump attachSeq)
  *   GET  /dsh-live-html/<asset>    sibling files of the attached HTML (same folder)
  *
- * The client half watches `attachSeq` and opens the sidebar browser tab at /page.
- * The page script polls /version every 300 ms and calls location.reload() when
- * it changes — no manual refresh. Scroll position is kept in sessionStorage.
+ * The client half watches `attachSeq` and opens the sidebar browser tab at the
+ * loopback /page URL. The page script polls /version every 300 ms and calls
+ * location.reload() when it changes — no manual refresh. Scroll position is kept
+ * in sessionStorage.
  */
 import fs from 'node:fs'
 import http from 'node:http'
@@ -25,6 +26,8 @@ const PREFIX = '/dsh-live-html'
 const ROOT = 'http://localhost'
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
 const SWARM_TAG = '<script data-dsh-live-swarm src="/dsh-live-html/swarm.js"></script>'
+const INJECT_START = '<!--dsh-live-html:inject:start-->'
+const INJECT_END = '<!--dsh-live-html:inject:end-->'
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -181,11 +184,11 @@ const LIVE_GEN_SCRIPT = [
   '      var st = document.createElement("style");',
   '      st.id = "dsh-live-style";',
   '      st.textContent =',
-  '        "html[data-dsh-live-writing] [data-live-block]{outline:1.5px dashed rgba(56,189,248,.42);outline-offset:6px;border-radius:14px}" +',
-  '        "html[data-dsh-live-writing] [data-live-focus]{outline:1.5px solid rgba(56,189,248,.95);outline-offset:4px;border-radius:6px;box-shadow:0 0 0 6px rgba(56,189,248,.10)}" +',
-  '        "html[data-dsh-live-writing] [data-live-focus][data-live-role=copy]{outline-color:rgba(129,140,248,.95);box-shadow:0 0 0 6px rgba(129,140,248,.10)}" +',
-  '        "html[data-dsh-live-writing] [data-live-focus][data-live-role=media]{outline-color:rgba(244,114,182,.95);box-shadow:0 0 0 6px rgba(244,114,182,.10)}" +',
-  '        "html[data-dsh-live-writing] [data-live-focus][data-live-role=ui]{outline-color:rgba(52,211,153,.95);box-shadow:0 0 0 6px rgba(52,211,153,.10)}" +',
+  '        "html[data-dsh-live-writing] [data-live-block]{outline:1px dashed rgba(56,189,248,.16);outline-offset:4px}" +',
+  '        "html[data-dsh-live-writing] [data-live-focus]{outline:1.5px solid rgba(56,189,248,.85);outline-offset:3px}" +',
+  '        "html[data-dsh-live-writing] [data-live-focus][data-live-role=copy]{outline-color:rgba(129,140,248,.9)}" +',
+  '        "html[data-dsh-live-writing] [data-live-focus][data-live-role=media]{outline-color:rgba(244,114,182,.9)}" +',
+  '        "html[data-dsh-live-writing] [data-live-focus][data-live-role=ui]{outline-color:rgba(52,211,153,.9)}" +',
   '        "html[data-dsh-live-writing] [class*=reveal]{opacity:1 !important;transform:none !important;transition:none !important}" +',
   '        ".dsh-live-hud{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:2147483000;display:flex;align-items:center;gap:8px;padding:8px 16px;border-radius:999px;background:rgba(15,20,35,.93);color:#eaf2ff;font:12px/1.4 system-ui,sans-serif;letter-spacing:.03em;box-shadow:0 14px 34px rgba(0,0,0,.35);max-width:calc(100vw - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +',
   '        ".dsh-live-hud i{width:7px;height:7px;border-radius:50%;background:#38bdf8;flex:none}" +',
@@ -238,29 +241,148 @@ const LIVE_GEN_SCRIPT = [
   '      hud.querySelector("span").textContent = (blockCount ? blockCount + " 块 · " : "") + chars.toLocaleString() + " 字符";',
   '    }',
   '',
-  '    function stripInjected(text) {',
-  '      var i = text.indexOf("<script data-dsh-live");',
-  '      return i >= 0 ? text.slice(0, i) : text;',
+    '    function stripInjected(text) {',
+   '      var marker = "' + INJECT_START + '";',
+   '      var i = text.indexOf(marker);',
+   '      if (i >= 0) return text.slice(0, i);',
+   '      var legacy = text.lastIndexOf("<script data-dsh-live-html>");',
+   '      return legacy >= 0 ? text.slice(0, legacy) : text;',
+   '    }',
+   '',
+  '    function bodyContentStart(text) {',
+  '      var m = /<body\\b[^>]*>/i.exec(text);',
+  '      return m ? m.index + m[0].length : -1;',
   '    }',
+   '',
+   '    function syncHeadAndBody(doc) {',
+   '      if (doc.head) {',
+   '        var nodes = doc.head.querySelectorAll("style, link[rel=\\"stylesheet\\"], base");',
+   '        var wanted = [];',
+   '        for (var n = 0; n < nodes.length; n++) wanted.push(nodes[n].outerHTML);',
+   '        var sig = wanted.join("\\n");',
+   '        if (sig !== lastHeadSig) {',
+   '          lastHeadSig = sig;',
+   '          var olds = document.head.querySelectorAll("[data-dsh-live-head]");',
+   '          for (var o = olds.length - 1; o >= 0; o--) olds[o].parentNode.removeChild(olds[o]);',
+   '          for (var a = 0; a < wanted.length; a++) {',
+   '            var wrap = document.createElement("div");',
+   '            wrap.innerHTML = wanted[a];',
+   '            var el = wrap.firstChild;',
+   '            if (el && el.nodeType === 1) {',
+   '              el.setAttribute("data-dsh-live-head", "");',
+   '              document.head.appendChild(el);',
+   '            }',
+   '          }',
+   '        }',
+   '      }',
+    '      if (doc.body) syncAttrs(document.body, doc.body);',
+    '    }',
+    '',
+    '    /* Patch in place instead of replacing body.innerHTML on every tick:',
+    '       element identity survives progressive reveal, so typers, sweeps and',
+    '       cursors keep working on the same nodes instead of restarting. */',
+    '    var styleCache = typeof WeakMap === "function" ? new WeakMap() : null;',
+    '    function syncAttrs(a, b) {',
+    '      var i, nm, at;',
+    '      for (i = a.attributes.length - 1; i >= 0; i--) {',
+    '        nm = a.attributes[i].name;',
+    '        if (nm !== "style" && !b.hasAttribute(nm)) a.removeAttribute(nm);',
+    '      }',
+    '      for (i = 0; i < b.attributes.length; i++) {',
+    '        at = b.attributes[i]; nm = at.name;',
+    '        if (nm === "style") continue;',
+    '        if (a.getAttribute(nm) !== at.value) a.setAttribute(nm, at.value);',
+    '      }',
+    '      var bs = b.getAttribute("style") || "";',
+    '      if (styleCache) {',
+    '        if (styleCache.get(a) !== bs) {',
+    '          if (bs) a.setAttribute("style", bs); else a.removeAttribute("style");',
+    '          styleCache.set(a, bs);',
+    '        }',
+    '      } else if ((a.getAttribute("style") || "") !== bs) {',
+    '        if (bs) a.setAttribute("style", bs); else a.removeAttribute("style");',
+    '      }',
+    '    }',
+    '    function sameNode(a, b) {',
+    '      if (!a || !b || a.nodeType !== b.nodeType) return false;',
+    '      if (a.nodeType === 1) return a.nodeName === b.nodeName;',
+    '      return true;',
+    '    }',
+    '    function patchInto(a, b) {',
+    '      if (!sameNode(a, b)) {',
+    '        var fresh = document.importNode(b, true);',
+    '        if (a.parentNode) a.parentNode.replaceChild(fresh, a);',
+    '        return fresh;',
+    '      }',
+    '      if (a.nodeType === 3 || a.nodeType === 8) {',
+    '        if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue;',
+    '        return a;',
+    '      }',
+    '      syncAttrs(a, b);',
+    '      morphChildren(a, b);',
+    '      return a;',
+    '    }',
+    '    function morphChildren(parent, src) {',
+    '      var want = src.childNodes;',
+    '      var cur = parent.childNodes;',
+    '      var i = 0, j = 0;',
+    '      while (j < want.length) {',
+    '        var w = want[j];',
+    '        var c = cur[i] || null;',
+    '        if (c && sameNode(c, w)) { patchInto(c, w); i++; j++; continue; }',
+    '        var found = -1;',
+    '        for (var k = i + 1; k < cur.length && k < i + 12; k++) {',
+    '          if (sameNode(cur[k], w)) { found = k; break; }',
+    '        }',
+    '        if (found >= 0) {',
+    '          var moved = cur[found];',
+    '          parent.insertBefore(moved, c);',
+    '          patchInto(moved, w);',
+    '          i++; j++; continue;',
+    '        }',
+    '        var cNeededLater = false;',
+    '        if (c) {',
+    '          for (var m = j + 1; m < want.length && m < j + 12; m++) {',
+    '            if (sameNode(c, want[m])) { cNeededLater = true; break; }',
+    '          }',
+    '        }',
+    '        var fresh = document.importNode(w, true);',
+    '        if (cNeededLater) parent.insertBefore(fresh, c);',
+    '        else if (c) parent.replaceChild(fresh, c);',
+    '        else parent.appendChild(fresh);',
+    '        i++; j++;',
+    '      }',
+    '      while (cur.length > i) parent.removeChild(cur[cur.length - 1]);',
+    '    }',
   '',
   '    var VOID = {area:1,base:1,br:1,col:1,embed:1,hr:1,img:1,input:1,link:1,meta:1,param:1,source:1,track:1,wbr:1};',
   '    function balanceHtml(s) {',
   '      var lastLt = s.lastIndexOf("<");',
   '      if (lastLt > s.lastIndexOf(">")) s = s.slice(0, lastLt);',
-  '      var stack = [];',
-  '      var i = 0;',
-  '      while (i < s.length) {',
-  '        var lt = s.indexOf("<", i);',
-  '        if (lt < 0) break;',
-  '        var gt = s.indexOf(">", lt);',
-  '        if (gt < 0) break;',
-  '        var raw = s.slice(lt, gt + 1);',
-  '        var m = /^<\\s*(\\/)?\\s*([a-zA-Z][\\w-]*)/.exec(raw);',
-  '        if (m) {',
-  '          var closing = !!m[1];',
-  '          var name = m[2].toLowerCase();',
-  '          var self = /\\/\\s*>$/.test(raw) || VOID[name] === 1;',
-  '          if (closing) {',
+    '      var stack = [];',
+   '      var i = 0;',
+   '      while (i < s.length) {',
+   '        var lt = s.indexOf("<", i);',
+   '        if (lt < 0) break;',
+   '        if (s.slice(lt, lt + 4) === "<!--") { var ce = s.indexOf("-->", lt + 4); i = ce < 0 ? s.length : ce + 3; continue; }',
+   '        var gt = s.indexOf(">", lt);',
+   '        if (gt < 0) break;',
+   '        var raw = s.slice(lt, gt + 1);',
+   '        var m = /^<\\s*(\\/)?\\s*([a-zA-Z][\\w-]*)/.exec(raw);',
+   '        if (m) {',
+   '          var closing = !!m[1];',
+   '          var name = m[2].toLowerCase();',
+   '          var self = /\\/\\s*>$/.test(raw) || VOID[name] === 1;',
+  '          if (!closing && !self && (name === "script" || name === "style")) {',
+  '            var low = s.toLowerCase();',
+  '            var re2 = new RegExp("</" + name + "\\\\s*>", "ig");',
+  '            re2.lastIndex = gt + 1;',
+  '            var rm = re2.exec(low);',
+  '            if (rm) { i = rm.index + rm[0].length; continue; }',
+  '            s = s.slice(0, lt);',
+  '            break;',
+  '          }',
+   '          if (closing) {',
   '            for (var k = stack.length - 1; k >= 0; k--) { if (stack[k] === name) { stack.length = k; break; } }',
   '          } else if (!self) stack.push(name);',
   '        }',
@@ -300,11 +422,18 @@ const LIVE_GEN_SCRIPT = [
   '        var role = roleOf(head);',
   '        if (role) head.setAttribute("data-live-role", role);',
   '      }',
-  '      document.body.innerHTML = doc.body ? doc.body.innerHTML : "";',
-  '      updateHud(text.length, head, blocks.length);',
-  '    }',
+    '      if (doc.body) {',
+    '        syncAttrs(document.body, doc.body);',
+    '        morphChildren(document.body, doc.body);',
+    '      } else {',
+    '        document.body.innerHTML = "";',
+    '      }',
+   '      syncHeadAndBody(doc);',
+   '      updateHud(text.length, head, blocks.length);',
+   '    }',
   '',
-  '    var lastPainted = "";',
+    '    var lastPainted = "";',
+   '    var lastHeadSig = "";',
   '    function paint(text) {',
   '      if (text === lastPainted) return;',
   '      lastPainted = text;',
@@ -320,11 +449,26 @@ const LIVE_GEN_SCRIPT = [
   '    function revealTick() {',
   '      revealTimer = 0;',
   '      var body = targetText.slice(headPrefix.length);',
-  '      if (shownBody >= body.length) return;',
-  '      shownBody = Math.min(body.length, shownBody + revealChars);',
+  '      if (shownBody > body.length) shownBody = body.length;',
+  '      if (shownBody >= body.length) { paint(balanceHtml(headPrefix + body)); return; }',
+  '      shownBody = Math.min(body.length, advanceReveal(body, shownBody));',
   '      displayText = headPrefix + body.slice(0, shownBody);',
   '      paint(balanceHtml(displayText));',
   '      revealTimer = window.setTimeout(revealTick, revealInterval);',
+  '    }',
+  '    function advanceReveal(body, from) {',
+  '      var end = Math.min(body.length, from + revealChars);',
+  '      var lt = body.lastIndexOf("<", end - 1);',
+  '      if (lt >= from) {',
+  '        var gt = body.indexOf(">", lt);',
+  '        if (gt < 0) return body.length;',
+  '        if (gt >= end) end = gt + 1;',
+  '      }',
+  '      if (body.slice(end - 4, end) === "<!--") {',
+  '        var ce = body.indexOf("-->", end - 4);',
+  '        end = ce < 0 ? body.length : ce + 3;',
+  '      }',
+  '      return Math.min(body.length, end);',
   '    }',
   '    function startReveal() {',
   '      if (revealTimer) return;',
@@ -336,24 +480,17 @@ const LIVE_GEN_SCRIPT = [
   '      window.location.reload();',
   '    }',
   '',
-  '    function pull() {',
+    '    function pull() {',
   '      if (mode !== "live") return;',
   '      origFetch(location.pathname + "?ts=" + Date.now(), { cache: "no-store" })',
   '        .then(function (r) { return r.ok ? r.text() : ""; })',
   '        .then(function (t) {',
   '          if (t !== lastText) {',
   '            lastText = t;',
-  '            targetText = stripInjected(t);',
-  '            var bi = targetText.indexOf("<body>");',
-  '            var hp = bi >= 0 ? targetText.slice(0, bi + 6) : "";',
-  '            if (hp !== headPrefix) {',
-  '              headPrefix = hp;',
-  '              shownBody = 0;',
-  '              displayText = headPrefix;',
-  '              paint(displayText);',
-  '            }',
-  '            if (targetText.length < displayText.length) shownBody = Math.min(shownBody, targetText.slice(headPrefix.length).length);',
-  '            startReveal();',
+    '            targetText = stripInjected(t);',
+    '            var bs = bodyContentStart(targetText);',
+    '            headPrefix = bs < 0 ? targetText : targetText.slice(0, bs);',
+    '            startReveal();',
   '          }',
   '        })',
   '        .catch(function () {})',
@@ -386,12 +523,10 @@ const LIVE_GEN_SCRIPT = [
   '            }',
   '            return origFetch(url, opts);',
   '          };',
-  '          origFetch(location.pathname + "?ts=" + Date.now(), { cache: "no-store" })',
-  '            .then(function (r) { return r.ok ? r.text() : ""; })',
-  '            .then(function (t) { lastText = t; pull(); })',
-  '            .catch(function () { pull(); });',
-  '        });',
-  '    }',
+    '        })',
+   '        .catch(function () {})',
+   '        .then(function () { pull(); });',
+   '    }',
   '',
   '    function end() {',
   '      mode = null;',
@@ -401,7 +536,7 @@ const LIVE_GEN_SCRIPT = [
   '      reloadAtTop();',
   '    }',
   '',
-  '    function localReplay(chars, interval) {',
+    '    function localReplay(chars, interval) {',
   '      if (mode) return;',
   '      mode = "replay";',
   '      window.__dshLiveGenActive = true;',
@@ -419,13 +554,12 @@ const LIVE_GEN_SCRIPT = [
   '      if (revealTimer) { window.clearTimeout(revealTimer); revealTimer = 0; }',
   '      origFetch(location.pathname + "?ts=" + Date.now(), { cache: "no-store" })',
   '        .then(function (r) { return r.ok ? r.text() : ""; })',
-  '        .then(function (text) {',
-  '          text = stripInjected(text);',
-  '          if (!text) { mode = null; window.location.reload(); return; }',
-  '          var bs = text.indexOf("<body>");',
-  '          bs = bs >= 0 ? bs + 6 : 0;',
-  '          var prefix = text.slice(0, bs);',
-  '          var rest = Array.from(text.slice(bs));',
+    '        .then(function (text) {',
+   '          text = stripInjected(text);',
+   '          if (!text) { mode = null; window.__dshLiveGenActive = false; document.documentElement.removeAttribute("data-dsh-live-writing"); window.location.reload(); return; }',
+  '          var bs = bodyContentStart(text);',
+  '          var prefix = bs < 0 ? text : text.slice(0, bs);',
+  '          var rest = bs < 0 ? [] : Array.from(text.slice(bs));',
   '          var i = 0;',
   '          var timer = window.setInterval(function () {',
   '            i = Math.min(rest.length, i + chars);',
@@ -440,7 +574,7 @@ const LIVE_GEN_SCRIPT = [
   '            }',
   '          }, interval);',
   '        })',
-  '        .catch(function () { mode = null; });',
+   '        .catch(function () { mode = null; window.__dshLiveGenActive = false; document.documentElement.removeAttribute("data-dsh-live-writing"); });',
   '    }',
   '',
   '    function pollState() {',
@@ -481,15 +615,20 @@ function readJson(req) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let total = 0
+    let done = false
     req.on('data', (chunk) => {
+      if (done) return
       total += chunk.length
       if (total > 256 * 1024) {
+        done = true
         reject(new Error('request body too large'))
         return
       }
       chunks.push(chunk)
     })
     req.on('end', () => {
+      if (done) return
+      done = true
       try {
         resolve(chunks.length === 0 ? {} : JSON.parse(Buffer.concat(chunks).toString('utf8')))
       } catch {
@@ -502,8 +641,32 @@ function readJson(req) {
 
 function putReloadScript(html) {
   const inject = RELOAD_SCRIPT + '\n' + FOCUS_SCRIPT + '\n' + LIVE_GEN_SCRIPT + '\n' + SWARM_TAG
-  if (/<\/body\s*>/i.test(html)) return html.replace(/<\/body\s*>/i, inject + '\n</body>')
-  return html + '\n' + inject + '\n'
+  const block = INJECT_START + '\n' + inject + '\n' + INJECT_END
+  // Insert before the LAST </body> that is outside of inline <script>/<style> blocks.
+  const lower = html.toLowerCase()
+  let pos = -1
+  let i = 0
+  while (i < html.length) {
+    const lt = lower.indexOf('<', i)
+    if (lt < 0) break
+    if (lower.startsWith('<!--', lt)) {
+      const end = lower.indexOf('-->', lt + 4)
+      i = end < 0 ? html.length : end + 3
+      continue
+    }
+    const m = /^<(script|style)\b[^>]*>/i.exec(html.slice(lt, lt + 1024))
+    if (m) {
+      const close = new RegExp('</' + m[1] + '\\s*>', 'ig')
+      close.lastIndex = lt + m[0].length
+      const cm = close.exec(html)
+      i = cm ? cm.index + cm[0].length : html.length
+      continue
+    }
+    if (/^<\/body\s*>/i.test(html.slice(lt, lt + 16))) pos = lt
+    i = lt + 1
+  }
+  if (pos >= 0) return html.slice(0, pos) + block + '\n' + html.slice(pos)
+  return html + '\n' + block + '\n'
 }
 
 export const inject = ['webServer']
@@ -516,7 +679,13 @@ export function apply(ctx) {
   // Time-based so a newer attach always outranks a sequence the browser
   // remembered from before a plugin reload.
   let attachSeq = Date.now()
+  const bumpAttachSeq = () => {
+    attachSeq = Math.max(Date.now(), attachSeq + 1)
+    return attachSeq
+  }
   let lastWholeHtml = ''
+  let lastWholePath = ''
+  let realRootCache = { path: '', real: '' }
 
   // The sidebar browser rejects the DSH app's own origin, so the page gets its
   // own tiny loopback HTTP server on an ephemeral port.
@@ -533,27 +702,54 @@ export function apply(ctx) {
     }
   }
 
-  // The version covers every file in the attached page's folder, so a
-  // multi-page site reloads no matter which page (or shared css/js) changed.
+  // The version covers every file under the attached page's folder (including
+  // subdirectories such as assets/ and css/), so shared css/js changes reload.
   const versionOf = () => {
     if (filePath === '' || statOf() === null) return '0'
     const dir = path.dirname(filePath)
     const sig = []
-    try {
-      for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!d.isFile()) continue
+    const walk = (d) => {
+      let entries
+      try {
+        entries = fs.readdirSync(d, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        const full = path.join(d, entry.name)
         try {
-          const st = fs.statSync(path.join(dir, d.name))
-          sig.push(d.name + ':' + st.mtimeMs + ':' + st.size)
+          const st = fs.statSync(full)
+          if (st.isDirectory()) {
+            // state/ holds live-gen control files (gen.json); .git & node_modules
+            // are huge or irrelevant — none of them are page content.
+            if (entry.isDirectory() && entry.name !== 'state' && entry.name !== '.git' && entry.name !== 'node_modules') walk(full)
+            continue
+          }
+          if (st.isFile()) sig.push(path.relative(dir, full) + ':' + st.mtimeMs + ':' + st.size)
         } catch {
           // a file that vanished mid-scan: ignore it
         }
       }
+    }
+    try {
+      walk(dir)
     } catch {
       return '0'
     }
     sig.sort()
     return crypto.createHash('sha1').update(sig.join('|')).digest('hex').slice(0, 16)
+  }
+
+  const realSiteRoot = (dir) => {
+    if (realRootCache.path === dir) return realRootCache.real
+    let real = ''
+    try {
+      real = fs.realpathSync(dir)
+    } catch {
+      real = ''
+    }
+    realRootCache = { path: dir, real }
+    return real
   }
 
   const pageUrl = () => (pagePort === 0 ? null : 'http://127.0.0.1:' + pagePort + PREFIX + '/page')
@@ -596,13 +792,18 @@ export function apply(ctx) {
   }
 
   const handle = async (req, res) => {
-    let sub = ''
+    let rawPath = ''
     try {
-      sub = new URL(req.url, ROOT).pathname.slice(PREFIX.length)
+      rawPath = new URL(req.url, ROOT).pathname
     } catch {
       sendJson(res, 400, { error: 'bad url' })
       return
     }
+    if (rawPath !== PREFIX && !rawPath.startsWith(PREFIX + '/')) {
+      sendJson(res, 404, { error: 'not found' })
+      return
+    }
+    let sub = rawPath.slice(PREFIX.length)
     if (sub === '' || sub === '/') sub = '/state'
 
     if (sub === '/swarm.js') {
@@ -651,7 +852,10 @@ export function apply(ctx) {
         return
       }
       filePath = target
-      attachSeq = Date.now()
+      realRootCache = { path: '', real: '' }
+      lastWholeHtml = ''
+      lastWholePath = target
+      bumpAttachSeq()
       sendJson(res, 200, Object.assign({ ok: true }, stateOf()))
       return
     }
@@ -662,7 +866,10 @@ export function apply(ctx) {
         return
       }
       filePath = ''
-      attachSeq = Date.now()
+      realRootCache = { path: '', real: '' }
+      lastWholeHtml = ''
+      lastWholePath = ''
+      bumpAttachSeq()
       sendJson(res, 200, { ok: true, attachSeq })
       return
     }
@@ -685,13 +892,15 @@ export function apply(ctx) {
       let html
       try {
         const raw = fs.readFileSync(filePath, 'utf8')
-        /* A writer truncates then writes: a mid-write read can return an empty
-           file or half a file. Serve the last complete copy in that window so the
-           live mirror never resets to blank. During active generation a shorter
-           read is served as-is only if it still has a <body> and closing tags. */
-        const looksWhole = raw.length > 0 && /<\/body>\s*<\/html>/i.test(raw)
-        if (looksWhole) lastWholeHtml = raw
-        html = looksWhole ? raw : (lastWholeHtml || raw)
+        // Serve partial files as-is so live-gen can mirror progressive writes.
+        // Only bridge the brief truncate-to-empty window of a non-atomic save.
+        if (raw.length > 0 || lastWholePath !== filePath) {
+          lastWholeHtml = raw
+          lastWholePath = filePath
+          html = raw
+        } else {
+          html = lastWholeHtml
+        }
       } catch {
         sendJson(res, 404, { error: 'file not readable' })
         return
@@ -705,11 +914,33 @@ export function apply(ctx) {
 
     // sibling assets of the attached HTML (same directory only)
     if (filePath !== '') {
-      const rel = decodeURIComponent(sub.replace(/^\/+/, ''))
+      let rel
+      try {
+        rel = decodeURIComponent(sub.replace(/^\/+/, ''))
+      } catch {
+        sendJson(res, 400, { error: 'bad encoding' })
+        return
+      }
+      if (rel.includes('\0')) {
+        sendJson(res, 400, { error: 'bad path' })
+        return
+      }
       const dir = path.dirname(filePath)
       const target = path.resolve(dir, rel)
       if (target === dir || target.startsWith(dir + path.sep)) {
-        sendAsset(res, target)
+        const realRoot = realSiteRoot(dir)
+        let realTarget
+        try {
+          realTarget = fs.realpathSync(target)
+        } catch {
+          sendJson(res, 404, { error: 'not found' })
+          return
+        }
+        if (realRoot === '' || (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep))) {
+          sendJson(res, 403, { error: 'forbidden' })
+          return
+        }
+        sendAsset(res, realTarget)
         return
       }
       sendJson(res, 403, { error: 'forbidden' })
@@ -727,7 +958,11 @@ export function apply(ctx) {
   })
 
   try {
-    pageServer = http.createServer((req, res) => { void handle(req, res) })
+    pageServer = http.createServer((req, res) => {
+      void handle(req, res).catch(() => {
+        if (!res.writableEnded) sendJson(res, 500, { error: 'internal error' })
+      })
+    })
     pageServer.on('error', () => {})
     pageServer.listen(0, '127.0.0.1', () => {
       try {
