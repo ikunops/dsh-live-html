@@ -516,6 +516,7 @@ export function apply(ctx) {
   // Time-based so a newer attach always outranks a sequence the browser
   // remembered from before a plugin reload.
   let attachSeq = Date.now()
+  let lastWholeHtml = ''
 
   // The sidebar browser rejects the DSH app's own origin, so the page gets its
   // own tiny loopback HTTP server on an ephemeral port.
@@ -683,7 +684,14 @@ export function apply(ctx) {
       }
       let html
       try {
-        html = fs.readFileSync(filePath, 'utf8')
+        const raw = fs.readFileSync(filePath, 'utf8')
+        /* A writer truncates then writes: a mid-write read can return an empty
+           file or half a file. Serve the last complete copy in that window so the
+           live mirror never resets to blank. During active generation a shorter
+           read is served as-is only if it still has a <body> and closing tags. */
+        const looksWhole = raw.length > 0 && /<\/body>\s*<\/html>/i.test(raw)
+        if (looksWhole) lastWholeHtml = raw
+        html = looksWhole ? raw : (lastWholeHtml || raw)
       } catch {
         sendJson(res, 404, { error: 'file not readable' })
         return
