@@ -118,6 +118,32 @@ test('version hash covers files in subdirectories and symlinked files', async (t
   assert.notEqual(v2, v1, 'version must change when assets/app.css changes')
 })
 
+test('version scan ignores state/.git/node_modules and does not recurse through symlinked directory cycles', async (t) => {
+  const dir = makeTempDir(t)
+  const index = path.join(dir, 'index.html')
+  fs.writeFileSync(index, '<!doctype html><body>cycle-safe</body>')
+  for (const sub of ['state', '.git', 'node_modules']) {
+    fs.mkdirSync(path.join(dir, sub), { recursive: true })
+    fs.writeFileSync(path.join(dir, sub, 'noise.txt'), 'initial')
+  }
+  // Symlink a folder to its own parent: traversal must not loop forever.
+  fs.symlinkSync(dir, path.join(dir, 'assets-loop'), 'junction')
+
+  const host = await startHost(t)
+  await host.call({ method: 'POST', path: '/dsh-live-html/attach', body: JSON.stringify({ file: index }) })
+  const v1 = (await host.call({ path: '/dsh-live-html/version' })).body
+  assert.match(v1, /^[0-9a-f]{16}$/)
+
+  const future = new Date(Date.now() + 5000)
+  for (const sub of ['state', '.git', 'node_modules']) {
+    const p = path.join(dir, sub, 'noise.txt')
+    fs.writeFileSync(p, 'changed content size')
+    fs.utimesSync(p, future, future)
+  }
+  const v2 = (await host.call({ path: '/dsh-live-html/version' })).body
+  assert.equal(v2, v1, 'state/, .git/, node_modules/ changes and symlink cycles must be skipped')
+})
+
 test('oversized or invalid JSON bodies on /attach return 400 cleanly and keep server healthy', async (t) => {
   const host = await startHost(t)
   const big = 'x'.repeat(300 * 1024)

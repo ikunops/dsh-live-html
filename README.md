@@ -6,13 +6,13 @@
 
 1. Host 提供一个回环 HTTP 路由族 `/dsh-live-html/*`：
    - `GET /dsh-live-html/page` —— 读取被附着的 HTML，在 `</body>` 前注入四段脚本（自动刷新、聚焦相机、live-gen 镜像、swarm 光标）后返回（不落盘，不改原文件）
-   - `GET /dsh-live-html/version` —— 返回 `<mtimeMs>-<size>`，页面脚本每 300ms 取一次
+   - `GET /dsh-live-html/version` —— 返回整个页面目录（跳过 `state/`、`.git/`、`node_modules/`，含子目录与符号链接文件）的签名哈希（sha1 前 16 位），页面脚本每 300ms 取一次
    - `GET /dsh-live-html/state` —— `{ attached, file, attachSeq, version, exists, mtimeMs, size }`
    - `POST /dsh-live-html/attach` —— body `{ "file": "绝对路径.html" }`，附着并 `attachSeq++`
    - `POST /dsh-live-html/detach`
    - `GET /dsh-live-html/swarm.js` —— swarm 光标集群脚本（`swarm-overlay.js`）
    - 其它路径 = 被附着 HTML 同目录的静态资源（CSS / JS / 图片 / 字体…），挡跨目录穿越
-2. Client（`client.js`）每 500ms 看一次 `state.attachSeq`；一看到新的 attach 就调 `ctx.sidebarRight.openTab('browser', { params: { url: location.origin + '/dsh-live-html/page' } })`，在侧栏浏览器里打开。
+2. Client（`client.js`）每 500ms 拉一次 `/dsh-live-html/state`，比对 `attachSeq + '|' + state.url`（带 `inFlight` 并发去重与 dispose 保护）；发现新 attach 或端口变化时调 `ctx.sidebarRight.openTab('browser', { params: { url: state.url } })` 在侧栏浏览器打开（`state.url` 指向插件自带的 `http://127.0.0.1:<临时端口>/dsh-live-html/page`）。
 3. `page` 的脚本：
    - 每 300ms `fetch('/dsh-live-html/version')`，变了就 `location.reload()`；
    - 用 `sessionStorage` 记 `scrollY`，reload 后回到原位置。
@@ -44,7 +44,7 @@ Invoke-WebRequest -Method POST -Uri http://127.0.0.1:<DSH Web 端口>/dsh-live-h
 | `GET /dsh-live-html/state` | 当前附着状态和版本 |
 | `POST /dsh-live-html/attach` | `{ "file": "…/x.html" }` 附着（并触发侧栏浏览器打开） |
 | `GET /dsh-live-html/page` | 带自动刷新脚本的页面 |
-| `GET /dsh-live-html/version` | 版本号（`mtime-size`） |
+| `GET /dsh-live-html/version` | 版本号（目录文件 mtime+size 签名哈希，前 16 位 hex） |
 | `POST /dsh-live-html/detach` | 解除附着 |
 
 ## 聚焦跟随（focus camera）
@@ -82,13 +82,13 @@ Invoke-WebRequest -Method POST -Uri http://127.0.0.1:<DSH Web 端口>/dsh-live-h
 只在 `html[data-dsh-live-writing]`（live-gen 镜像进行中）时出现。脚本由 `/dsh-live-html/swarm.js` 提供，挂在 `document.documentElement` 上，不随 `body` 重建消失，也不依赖任何页面侧代码。
 
 - **施工胶囊（顶部居中）**：`施工中 · 活跃光标 N · 已落位 M 项`，带扫动进度条；收尾时切换为 `收尾校验中 · 光标聚拢`。
-- **控制条（右下角）**：`并发 1 / 3 / 6`、`速度 1× / 2× / 3×`，施工中点击即时生效（默认 `6` / `2×`）。并发数限制同时在岗的光标数；速度按比例缩放逐字、拉框、扫描、参考线和光标移动。
+- **控制条（右下角）**：`并发 1 / 3 / 6 / 10`、`速度 1× / 2× / 3×`，施工中点击即时生效（默认 `6` / `2×`）。并发数限制同时在岗的光标数；速度按比例缩放逐字、拉框、扫描、参考线和光标移动。
 - **只给真实有活的元素派光标**：对比前后两次 DOM 快照，只给「新出现或文本变长」的元素派工；光标身份绑定 DOM 元素（WeakMap），兄弟元素新增不会导致 key 漂移或重复派工。
 - **光标先到位、动作再发生**：新光标出生在目标附近（偏差约 90px 内），到位后才开始动作；光标追击带紧贴吸附（误差 <1.2px）。
 - **拉框 + 尺寸**：`layout` / `ui` 光标飞到元素左上角，沿右下角拉出测量框；宽高与 `宽 × 高` 徽章跟着光标增长。每个元素只量一次，量完即淡出，不反复量。
 - **逐字输入**：`copy` 文本在光标到位前不遮原文；到位后用同宽同位置、保留背景/边框/圆角/flex 样式的覆盖层副本，从「已有字数」往后逐字追（绝不把已出现的字再抹掉重打），追平后短暂停留即交还原文并收工。同一行里的 `span / strong / output / dt / dd` 等小字合并成一个 `copy-NN` 文本组；短标签快、长段落封顶。
 - **视觉扫描**：`img / svg / video / canvas / picture` 与 `hero-art / card-art / visual / illustration / artwork / mockup` 等大视觉块**不隐藏原文**，只由箭头光标沿一条粉白下扫线推进（1× 约 0.9s / 2× 约 0.45s）。
-- **参考线对齐**：同一行/列兄弟元素边缘差 ≤5px 时，琥珀色钢笔光标（`align-NN`）从起点拉出青色虚线，并标注 `顶对齐 / 底对齐 / 左对齐 / 右对齐 · Δpx`；最多同时 2 条。
+- **参考线对齐**：同一行/列兄弟元素边缘差 ≤5px 时，琥珀色钢笔光标（`align-NN`）从起点拉出青色虚线，并标注 `顶对齐 / 底对齐 / 左对齐 / 右对齐 · Δpx`；最多同时 1 条（画完停留后淡出再画下一条）。
 - **不磨洋工**：只有真实推进（到位途中、打字中、测量中、扫描中）才刷新活跃时间；静默约 420ms（2× 时约 210ms）或离开视口即退休腾位，队列优先派视口内的活。
 - **不乱画**：收工不弹涟漪圆圈、不补画多余框；只有收尾聚拢（finale）有一次脉冲环。
 - **收尾**：live-gen 结束（`state/gen.json active:false` 或 replay 完成）→ `window.__dshSwarmFinale(reloadAtTop)` 让光标向焦点中心聚拢、打脉冲环，清理逐字副本/扫描/参考线后回顶刷新；成品页再显示 `全部拼装完成` 印章与底部 toast 约 3 秒。
@@ -96,3 +96,13 @@ Invoke-WebRequest -Method POST -Uri http://127.0.0.1:<DSH Web 端口>/dsh-live-h
 - **目标筛选**：跳过视觉块内部装饰与嵌套 inline 子元素，只给主要布局块、卡片、文本块派光标，避免几十个光标围着同一个小链接抢活。
 
 截图：`docs/swarm-overlay.png`。
+
+## 测试
+
+```powershell
+npm test          # node --test test/host.test.js test/client.test.js test/browser.test.js
+```
+
+- 不依赖插件运行时 `dependencies`（包内无 `node_modules`）：Host 测试用 Node 内置 `node:http` + 内存 mock `webServer`；Client 测试用 `node:vm` 加载 `client.js`。
+- 浏览器测试需要 `playwright-core` 与本机 Edge/Chrome：测试辅助脚本会自动在相邻工作区子目录的 `node_modules` 里查找 `playwright-core`（也可用环境变量 `DSH_PLAYWRIGHT_PKG` 指定某个 `package.json` 路径），并自动查找本机 Edge/Chrome（或用 `DSH_TEST_BROWSER` 指定浏览器 exe 路径）。
+

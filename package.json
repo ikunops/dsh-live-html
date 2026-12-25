@@ -9,7 +9,7 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node --test test/host.test.js test/browser.test.js"
+    "test": "node --test test/host.test.js test/client.test.js test/browser.test.js"
   },
   "description": "Serve a workspace HTML file on loopback with an auto-reload script and open it in the sidebar browser: every edit shows up without a manual refresh, with a live-gen mirror and cursor-led swarm overlay.",
   "exports": {

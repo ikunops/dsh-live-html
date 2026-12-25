@@ -717,14 +717,17 @@ export function apply(ctx) {
       }
       for (const entry of entries) {
         const full = path.join(d, entry.name)
+        // state/ holds live-gen control files (gen.json); .git & node_modules
+        // are huge or irrelevant — none of them are page content.
+        if (entry.isDirectory()) {
+          if (entry.name !== 'state' && entry.name !== '.git' && entry.name !== 'node_modules') walk(full)
+          continue
+        }
+        // Symlinked folders are not traversed (avoids cycles and walking outside
+        // the page folder); symlinked files are hashed through their target.
+        if (!entry.isFile() && !entry.isSymbolicLink()) continue
         try {
           const st = fs.statSync(full)
-          if (st.isDirectory()) {
-            // state/ holds live-gen control files (gen.json); .git & node_modules
-            // are huge or irrelevant — none of them are page content.
-            if (entry.isDirectory() && entry.name !== 'state' && entry.name !== '.git' && entry.name !== 'node_modules') walk(full)
-            continue
-          }
           if (st.isFile()) sig.push(path.relative(dir, full) + ':' + st.mtimeMs + ':' + st.size)
         } catch {
           // a file that vanished mid-scan: ignore it

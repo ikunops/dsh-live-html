@@ -28,13 +28,15 @@ window.__ModuleLoader__.load({
             if (s.attached && typeof s.url === 'string' && s.url !== '') {
               const token = String(s.attachSeq) + '|' + s.url
               if (token !== lastToken) {
+                // Only remember the token after openTab succeeds, so a throw
+                // (e.g. sidebar not mounted yet) is retried on the next tick.
+                ctx.sidebarRight.openTab('browser', { params: { url: s.url } })
                 lastToken = token
                 try {
                   window.sessionStorage.setItem(KEY, token)
                 } catch (error) {
                   void error
                 }
-                ctx.sidebarRight.openTab('browser', { params: { url: s.url } })
               }
             }
           } catch (error) {
