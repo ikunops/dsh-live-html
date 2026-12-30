@@ -1,11 +1,11 @@
 {
   "name": "dsh-live-html",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "license": "AGPL-3.0-only",
   "author": "ikunops <308492886@qq.com>",
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "^0.4.0-rc.2"
   },
   "type": "module",
   "scripts": {
